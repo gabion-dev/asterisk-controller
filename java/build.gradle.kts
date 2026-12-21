@@ -9,19 +9,17 @@
 // decoding and the audio frames. `check` then runs the whole library through
 // the shared vectors, the same files the Rust tests read.
 //
-// The library is published to Maven Central with every release of the
-// controller, under the controller's version: an application takes it as an
-// ordinary dependency, and the build of that application needs nothing of
-// Gabion's. `centralBundle` lays out what Central takes — the library, its
-// sources and documentation, the POM, a signature and checksums for each —
-// and the release uploads it.
+// The library is published to the repository of dev.gabion libraries,
+// https://maven.gabion.dev/, under a version of its own: an application takes
+// it as an ordinary dependency. `publishLibraryPublicationToLayoutRepository`
+// lays out the library, its sources and documentation and its descriptors in
+// build/layout, and the Library workflow uploads that.
 
 import net.ltgt.gradle.errorprone.errorprone
 
 plugins {
     `java-library`
     `maven-publish`
-    signing
     // Null is checked when the library compiles, as in the framework it is
     // compiled into: NullAway, run by Error Prone, of the same versions.
     id("net.ltgt.errorprone") version "5.1.1"
@@ -32,11 +30,11 @@ group = "dev.gabion"
 // The library's own version. It changes only when what the library is
 // changes — the protocol description, the generator of its types, or its
 // hand-written part — and only then is it published: a release of the
-// controller that leaves the protocol as it was publishes nothing to Maven
-// Central, which counts every publication against a monthly limit. A
-// controller release refuses to go out while these sources differ from the
-// published library of this version (scripts/library-is-published.sh), so a
-// changed protocol cannot reach a node before the library that speaks it.
+// controller that leaves the protocol as it was publishes no library, and an
+// application keeps the library it has. A controller release refuses to go
+// out while these sources differ from the published library of this version
+// (scripts/library-is-published.sh), so a changed protocol cannot reach a
+// node before the library that speaks it.
 version = "0.1.0-dev.8"
 
 val protocolPackage = "dev.gabion.telephony.protocol"
@@ -44,6 +42,7 @@ val repositoryRoot = layout.projectDirectory.dir("..")
 val protocolDescription = repositoryRoot.file("protocol/node-protocol.schema.json")
 val generatedSources = layout.buildDirectory.dir("generated/sources/protocol")
 val generatedResources = layout.buildDirectory.dir("generated/resources/protocol")
+val layoutDirectory = layout.buildDirectory.dir("layout")
 
 // Everything this build is compiled against or runs is checked against the
 // checksums pinned in gradle/verification-metadata.xml. The one thing that
@@ -84,7 +83,9 @@ java {
     toolchain {
         languageVersion = JavaLanguageVersion.of(25)
     }
-    // Central takes a library only with its sources and its documentation.
+    // The sources and the documentation go with the library: an editor shows
+    // them, and the sources jar is what a controller release is compared
+    // with (scripts/library-is-published.sh).
     withSourcesJar()
     withJavadocJar()
 }
@@ -216,6 +217,8 @@ tasks.javadoc {
     (options as StandardJavadocDocletOptions).apply {
         addBooleanOption("Xdoclint:all,-missing", true)
         addBooleanOption("Werror", true)
+        // No date in the pages: the same sources make the same jar.
+        addBooleanOption("notimestamp", true)
     }
 }
 
@@ -276,55 +279,25 @@ publishing {
         }
     }
     repositories {
-        // The layout Central takes, in a directory of its own: `centralBundle`
-        // packs it, the release uploads the archive.
+        // The Maven layout of this version alone, in a directory of its own:
+        // the Library workflow uploads it to the repository of dev.gabion
+        // libraries.
         maven {
-            name = "bundle"
-            url = uri(layout.buildDirectory.dir("central-bundle"))
+            name = "layout"
+            url = uri(layoutDirectory)
         }
     }
 }
 
-// Central refuses a file without its signature, so a bundle is never laid
-// out unsigned: without the key the build stops here, not at Central. The
-// key comes from the environment of the release, armored, with its
-// passphrase; it is never in the repository.
-signing {
-    val key = providers.environmentVariable("SIGNING_KEY")
-    val passphrase = providers.environmentVariable("SIGNING_PASSWORD")
-    useInMemoryPgpKeys(key.orNull, passphrase.orNull)
-    sign(publishing.publications["library"])
+tasks.named("publishLibraryPublicationToLayoutRepository") {
+    // The layout holds this version and nothing left from an earlier one.
+    doFirst { delete(layoutDirectory) }
 }
 
-val bundleDirectory = layout.buildDirectory.dir("central-bundle")
-
-tasks.withType<Sign>().configureEach {
-    doFirst {
-        if (System.getenv("SIGNING_KEY").isNullOrEmpty()) {
-            throw GradleException(
-                "SIGNING_KEY is not set: Central refuses unsigned files. Set SIGNING_KEY to the armored " +
-                    "private key and SIGNING_PASSWORD to its passphrase.",
-            )
-        }
-    }
-}
-
-tasks.named("publishLibraryPublicationToBundleRepository") {
-    // A bundle holds this version and nothing left from an earlier one.
-    doFirst { delete(bundleDirectory) }
-}
-
-val centralBundle = tasks.register<Zip>("centralBundle") {
-    description = "Packs the library, its sources, documentation, POM, signatures and checksums for Central."
-    group = "publishing"
-
-    dependsOn("publishLibraryPublicationToBundleRepository")
-    from(bundleDirectory)
-    // The repository's own index is not a part of a component, Central builds
-    // its own; a signature is not given checksums of its own — what Central
-    // asks for is a signature and checksums for each file of the component.
-    exclude("**/maven-metadata.xml*")
-    exclude("**/*.asc.*")
-    archiveFileName = "central-bundle.zip"
-    destinationDirectory = layout.buildDirectory.dir("distributions")
+// A published file is never replaced, and a release that stopped half-way is
+// run again: the same sources make the same jars, byte for byte, so the
+// files already published are recognised as the same ones.
+tasks.withType<AbstractArchiveTask>().configureEach {
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
 }

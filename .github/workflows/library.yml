@@ -9,35 +9,51 @@ permissions:
   contents: read
 
 # =============================================================================
-# The Java library of the node protocol, published to Maven Central under the
-# version in java/build.gradle.kts — run by hand, and only when the library
-# changed: its protocol description, the generator of its types or its
-# hand-written part. A controller release publishes nothing to Central and
-# refuses to go out while the library's sources differ from those published
-# under that version (scripts/library-is-published.sh); this workflow refuses
-# a version Central already has. Central counts every publication against a
-# monthly limit and never takes a version back, so the library is uploaded
-# and validated first and published last; anything failing before that drops
-# the deployment.
+# The Java library of the node protocol, published to the repository of
+# dev.gabion libraries, https://maven.gabion.dev/, under the version in
+# java/build.gradle.kts — run by hand from the main branch, and only when the
+# library changed: its protocol description, the generator of its types or its
+# hand-written part. A controller release publishes no library and refuses to
+# go out while the library's sources differ from those published under that
+# version (scripts/library-is-published.sh); this workflow refuses a version
+# the repository has with other sources. A published file is never replaced
+# there, so a changed library is a new version; the same sources build the
+# same files, byte for byte, so a run that stopped half-way is run again and
+# publishes what is missing.
 #
-# Secrets: SIGNING_KEY (the armored private key the library is signed with)
-# and SIGNING_PASSWORD (its passphrase); CENTRAL_TOKEN_USERNAME and
-# CENTRAL_TOKEN_PASSWORD (a user token of the Central Portal).
+# The versions up to 0.1.0-dev.8 were published to Maven Central first, and
+# older builds still take them from there. A version Central has with these
+# very sources is copied from it unchanged, with Central's signatures and
+# checksums, instead of being built again.
+#
+# The job signs in to AWS with GitHub's OIDC token as the publishing role of
+# this repository, which the repository's stack grants only to the main
+# branch and only for dev/gabion/node-protocol/: no key is stored here.
 # =============================================================================
 
 jobs:
   library:
     runs-on: ubuntu-24.04
-    # Central validates and publishes on its side, and says how far it has
-    # come only when asked. If it never comes to a state, the job ends here
-    # and the steps that drop an unpublished deployment run.
     timeout-minutes: 60
-    env:
-      CENTRAL: https://central.sonatype.com/api/v1/publisher
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
 
     steps:
       - name: Check out
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The publishing role is taken only from main: said here, before the
+      # build, rather than by AWS after it.
+      - name: Run from main
+        run: |
+          set -euo pipefail
+          [ "${GITHUB_REF}" = refs/heads/main ] \
+            || { echo "ERROR: the library is published from main only, not ${GITHUB_REF}" >&2; exit 1; }
 
       # The toolchain is pinned in rust-toolchain.toml: the build generates the
       # message types with `cargo run -p protocol-java`, and the service check
@@ -52,9 +68,13 @@ jobs:
           # renovate: datasource=custom.java-lts depName=java
           java-version: '25'
 
-      # A version Central has is never published again: a changed library is
-      # a new version.
+      # A version the repository has with other sources is never published
+      # again: a changed library is a new version. One it has with these
+      # sources is finished — the files there are passed over. One Maven
+      # Central has with these sources is copied; one it has with other
+      # sources is a version taken already.
       - name: The version is a new one
+        id: version
         run: |
           set -euo pipefail
           VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' java/build.gradle.kts)"
@@ -63,109 +83,66 @@ jobs:
           STATUS=0
           bash scripts/library-is-published.sh || STATUS=$?
           case "${STATUS}" in
-            3) echo "${VERSION} is new: it is published now" ;;
-            0) echo "ERROR: ${VERSION} is on Maven Central already, with these very sources" >&2; exit 1 ;;
-            *) echo "ERROR: ${VERSION} is on Maven Central already: raise the version in java/build.gradle.kts" >&2; exit 1 ;;
+            3) ;;
+            0) echo "${VERSION} is published already with these sources: what is missing of it is published now" ;;
+            *) echo "ERROR: ${VERSION} is published already with other sources: raise the version in java/build.gradle.kts" >&2; exit 1 ;;
           esac
+          STATUS=0
+          bash scripts/library-is-published.sh https://repo1.maven.org/maven2 || STATUS=$?
+          case "${STATUS}" in
+            3) echo "${VERSION} is new: it is built and published now"; echo "from=build" >> "${GITHUB_OUTPUT}" ;;
+            0) echo "${VERSION} is on Maven Central with these sources: it is copied"; echo "from=central" >> "${GITHUB_OUTPUT}" ;;
+            *) echo "ERROR: ${VERSION} is on Maven Central with other sources: raise the version in java/build.gradle.kts" >&2; exit 1 ;;
+          esac
+
+      # Every file Central lists for the version, as it is — the library, its
+      # sources and documentation, the descriptors, the signatures and the
+      # checksums. The publishing script checks each file against its
+      # checksums before anything is uploaded.
+      - name: Copy the version from Maven Central
+        if: steps.version.outputs.from == 'central'
+        run: |
+          set -euo pipefail
+          BASE="https://repo1.maven.org/maven2/dev/gabion/node-protocol/${VERSION}"
+          TARGET="java/build/layout/dev/gabion/node-protocol/${VERSION}"
+          rm -rf java/build/layout
+          mkdir -p "${TARGET}"
+          FILES="$(curl --fail --silent --show-error "${BASE}/" \
+            | grep -o "href=\"node-protocol-${VERSION}[^\"/]*\"" | sed 's/^href="//; s/"$//')"
+          [ -n "${FILES}" ] || { echo "ERROR: Central lists no file of ${VERSION}" >&2; exit 1; }
+          for FILE in ${FILES}; do
+            curl --fail --silent --show-error --output "${TARGET}/${FILE}" "${BASE}/${FILE}"
+            echo "copied ${FILE}"
+          done
 
       # The service check gives the controller the build record of the
       # Asterisk it is pinned to: the controller drives no other.
       - name: Asterisk the controller is pinned to
+        if: steps.version.outputs.from == 'build'
         run: bash scripts/fetch-asterisk.sh
 
       # Every check of the library first — the shared vectors, the service
       # connection with the controller, the documentation of what is written
-      # by hand — then the bundle Central takes, signed.
-      - name: Check and pack the library
+      # by hand — then its Maven layout.
+      - name: Check and lay out the library
+        if: steps.version.outputs.from == 'build'
         working-directory: java
-        env:
-          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
-          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
-        run: ./gradlew check centralBundle --console=plain
+        run: ./gradlew check publishLibraryPublicationToLayoutRepository --console=plain
 
-      - name: The bundle where Central takes it from
-        run: cp java/build/distributions/central-bundle.zip central-bundle.zip
+      # A signed statement, kept by GitHub, that these jars come from this
+      # workflow at this commit; `gh attestation verify <file> --repo
+      # gabion-dev/asterisk-controller` checks one. A copy from Central was
+      # not built here and gets none.
+      - name: Attest the build provenance
+        if: steps.version.outputs.from == 'build'
+        uses: actions/attest@v4
+        with:
+          subject-path: java/build/layout/dev/gabion/node-protocol/*/*.jar
 
-      # Uploaded for validation first. The deployment's identifier goes to the
-      # later steps.
-      - name: Upload the library to Central for validation
-        id: central
-        env:
-          TOKEN_USERNAME: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
-          TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
-        run: |
-          set -euo pipefail
-          TOKEN="$(printf '%s:%s' "${TOKEN_USERNAME}" "${TOKEN_PASSWORD}" | base64 -w0)"
-          echo "::add-mask::${TOKEN}"
-          echo "TOKEN=${TOKEN}" >> "${GITHUB_ENV}"
-          ID="$(curl --fail-with-body --silent --show-error \
-            --header "Authorization: Bearer ${TOKEN}" \
-            --form "bundle=@central-bundle.zip;type=application/octet-stream" \
-            "${CENTRAL}/upload?publishingType=USER_MANAGED&name=node-protocol-${VERSION}")"
-          echo "Central deployment ${ID}"
-          echo "id=${ID}" >> "${GITHUB_OUTPUT}"
-
-      # Central says how far it has come only when asked; ten seconds between
-      # questions. Validated is the state to go on from; failed carries its
-      # reasons, and they are printed.
-      - name: Wait until Central has validated the library
-        env:
-          ID: ${{ steps.central.outputs.id }}
-        run: |
-          set -euo pipefail
-          while true; do
-            STATUS="$(curl --fail-with-body --silent --show-error --request POST \
-              --header "Authorization: Bearer ${TOKEN}" "${CENTRAL}/status?id=${ID}")"
-            STATE="$(jq -r .deploymentState <<<"${STATUS}")"
-            echo "Central: ${STATE}"
-            case "${STATE}" in
-              VALIDATED) exit 0 ;;
-              FAILED) jq . <<<"${STATUS}" >&2; exit 1 ;;
-              PENDING|VALIDATING) sleep 10 ;;
-              *) echo "ERROR: unexpected state ${STATE}" >&2; jq . <<<"${STATUS}" >&2; exit 1 ;;
-            esac
-          done
-
-      # Validated: the library goes out now.
-      - name: Publish the library on Central
-        env:
-          ID: ${{ steps.central.outputs.id }}
-        run: |
-          set -euo pipefail
-          # From here on the deployment is never dropped: publishing may have
-          # begun even when the answer to this request is lost.
-          echo "PUBLISH_ASKED=1" >> "${GITHUB_ENV}"
-          curl --fail-with-body --silent --show-error --request POST \
-            --header "Authorization: Bearer ${TOKEN}" "${CENTRAL}/deployment/${ID}"
-          while true; do
-            STATUS="$(curl --fail-with-body --silent --show-error --request POST \
-              --header "Authorization: Bearer ${TOKEN}" "${CENTRAL}/status?id=${ID}")"
-            STATE="$(jq -r .deploymentState <<<"${STATUS}")"
-            echo "Central: ${STATE}"
-            case "${STATE}" in
-              PUBLISHED) exit 0 ;;
-              FAILED) jq . <<<"${STATUS}" >&2; exit 1 ;;
-              VALIDATED|PUBLISHING) sleep 10 ;;
-              *) echo "ERROR: unexpected state ${STATE}" >&2; jq . <<<"${STATUS}" >&2; exit 1 ;;
-            esac
-          done
-
-      # Anything failed before the library was published: the deployment is
-      # dropped, so that nothing of this run stays waiting on Central. Once
-      # publishing was asked for, nothing is dropped — the deployment named in
-      # the log is published from the Portal.
-      - name: Drop the unpublished deployment
-        if: failure() && steps.central.outputs.id != '' && env.PUBLISH_ASKED != '1'
-        env:
-          ID: ${{ steps.central.outputs.id }}
-        run: |
-          set -euo pipefail
-          STATE="$(curl --fail-with-body --silent --show-error --request POST \
-            --header "Authorization: Bearer ${TOKEN}" "${CENTRAL}/status?id=${ID}" | jq -r .deploymentState)"
-          echo "Central deployment ${ID}: ${STATE}"
-          case "${STATE}" in
-            VALIDATED|FAILED)
-              curl --fail-with-body --silent --show-error --request DELETE \
-                --header "Authorization: Bearer ${TOKEN}" "${CENTRAL}/deployment/${ID}"
-              echo "dropped" ;;
-            *) echo "left as it is: ${STATE}" ;;
+      # Every file written once, the version list last. A run that stopped
+      # half-way is run again: the files already there are the same bytes.
+      - name: Publish to maven.gabion.dev
+        uses: gabion-dev/maven-repository/publish@v1
+        with:
+          directory: java/build/layout
+          role: maven-repository-publisher-asterisk-controller

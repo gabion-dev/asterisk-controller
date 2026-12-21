@@ -543,20 +543,25 @@ each binary on clean hosts, and publishes the release only when all did and
 the dependency audit of the repository passed (`.github/workflows/audit.yml`,
 also run by hand from the Actions tab: every release the repository pins is
 its newest one, or a lag declared in `gabion-audit.json` with its reason). It
-publishes nothing to Maven Central.
+publishes no library.
 
-The Java library goes to Maven Central as `dev.gabion:node-protocol:<version>`
-with a version of its own (`java/build.gradle.kts`), by
-`.github/workflows/library.yml` run by hand, and only when the library changed
-— its protocol description, the generator of its types or its hand-written
-part: Central counts every publication against a monthly limit. That workflow
-refuses a version Central already has, uploads the signed bundle for Central to
-validate, and publishes it last, dropping it if anything fails before. A
-controller release goes out only while the library's sources are exactly those
-published under its version (`scripts/library-is-published.sh` compares the
-sources jar built here with the one on Central), and its notes name that
-library. `(cd java && ./gradlew centralBundle)` lays out the signed bundle; it
-needs `SIGNING_KEY` (an armored private key) and `SIGNING_PASSWORD`.
+The Java library goes to the repository of `dev.gabion` libraries,
+https://maven.gabion.dev/, as `dev.gabion:node-protocol:<version>` with a
+version of its own (`java/build.gradle.kts`), by
+`.github/workflows/library.yml` run by hand from `main`, and only when the
+library changed — its protocol description, the generator of its types or its
+hand-written part. A published file is never replaced there: that workflow
+refuses a version the repository has with other sources, and its jars are
+built byte for byte the same from the same sources, so a run that stopped
+half-way is run again. It signs in to AWS with GitHub's OIDC token as this
+repository's publishing role; no key is stored. The versions up to
+`0.1.0-dev.8` were published to Maven Central first; the workflow copies such a
+version from Central unchanged. A controller release goes out only while the
+library's sources are exactly those published under its version
+(`scripts/library-is-published.sh` compares the sources jar built here with
+the one in the repository), and its notes name that library.
+`(cd java && ./gradlew publishLibraryPublicationToLayoutRepository)` lays the
+library out in `java/build/layout`.
 
 ## Status
 

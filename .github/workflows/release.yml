@@ -31,9 +31,10 @@ permissions:
 # A release with a platform missing would be a different product under the
 # same tag.
 #
-# Nothing goes to Maven Central here. The Java library of the protocol has
-# versions of its own and is published by the Library workflow, only when the
-# protocol changes — Central counts every publication against a monthly limit.
+# No library is published here. The Java library of the protocol has
+# versions of its own and is published to https://maven.gabion.dev/ by the
+# Library workflow, only when the protocol changes: an application keeps its
+# library while the protocol stays as it was.
 # A controller release goes out only while the library's sources are exactly
 # those of the library published under its version (the `library` job): the
 # controller never speaks a protocol no published library speaks, and the
@@ -340,7 +341,7 @@ jobs:
             Not covered: Linux with glibc older than 2.34, musl (Alpine), Windows.
 
             ## Java library
-            The application side of the node protocol this controller speaks is on Maven Central: `dev.gabion:node-protocol:${{ env.LIBRARY }}`.
+            The application side of the node protocol this controller speaks is `dev.gabion:node-protocol:${{ env.LIBRARY }}`, in the repository of dev.gabion libraries, https://maven.gabion.dev/.
 
             ## License
             Business Source License 1.1 — the license of the Gabion framework.
